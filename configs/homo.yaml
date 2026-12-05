@@ -1,0 +1,7 @@
+# GARF-Homo fine-tuning.
+seed: 20261130
+max_parts: 100
+batch_size: 1
+workers: 0
+epochs: 100
+accumulate_grad_batches: 1
