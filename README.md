@@ -28,3 +28,7 @@ GARF samples one flow time per scene and perturbs fragment poses using Gaussian 
 | `ref_part` | `[B, P]` | Boolean reference-fragment mask |
 
 The configurations use a single reference fragment and 5,000 sampled points per scene. Preserve any additional batch fields required by the GARF encoder.
+
+## Evaluation
+
+The [evaluation guide](evaluation/README.md) covers pretrained GARF and LoRA inference on HyloFrac, skull fragments and real pig bone. It includes HDF5 preparation for HyloFrac, robustness sweeps and a CPU-only report generator for saved predictions.

@@ -1,0 +1,576 @@
+diff --git a/assembly/data/breaking_bad/module.py b/assembly/data/breaking_bad/module.py
+index 2900c0f..cb1db25 100644
+--- a/assembly/data/breaking_bad/module.py
++++ b/assembly/data/breaking_bad/module.py
+@@ -24,6 +24,7 @@ class BreakingBadDataModule(L.LightningDataModule):
+         mesh_sample_strategy: Literal["uniform", "poisson"] = "poisson",
+         random_anchor: bool = False,
+         additional_data_root: Optional[Dict[str, str]] = None,
++        test_split: str = "val",
+     ):
+         super().__init__()
+         self.data_root = data_root
+@@ -44,6 +45,9 @@ class BreakingBadDataModule(L.LightningDataModule):
+ 
+         self.mesh_sample_strategy = mesh_sample_strategy
+         self.random_anchor = random_anchor
++        # upstream hard-codes the val split for test/predict; keep that default
++        # but allow pointing the test dataloader at the real test split.
++        self.test_split = test_split
+ 
+         print("Using mesh sample strategy:", self.mesh_sample_strategy)
+ 
+@@ -112,7 +116,7 @@ class BreakingBadDataModule(L.LightningDataModule):
+             self.val_dataset = ConcatDataset(
+                 [
+                     self.dataset_cls(
+-                        split="val",
++                        split=self.test_split,
+                         data_root=(
+                             self.additional_data_root[category]
+                             if self.additional_data_root is not None
+@@ -148,6 +152,7 @@ class BreakingBadDataModule(L.LightningDataModule):
+             batch_size=self.batch_size,
+             num_workers=self.num_workers,
+             persistent_workers=False,
++            collate_fn=BreakingBadWeighted.collate_fn,
+         )
+ 
+     def test_dataloader(self):
+diff --git a/assembly/data/breaking_bad/weighted.py b/assembly/data/breaking_bad/weighted.py
+index e90c7b2..33ce9c1 100644
+--- a/assembly/data/breaking_bad/weighted.py
++++ b/assembly/data/breaking_bad/weighted.py
+@@ -160,7 +160,7 @@ class BreakingBadWeighted(BreakingBadBase):
+                 )
+                 ref_part[more_ref_part_idx] = True
+ 
+-        return {
++        out = {
+             "index": data["index"],
+             "name": data["name"],
+             "num_parts": num_parts,
+@@ -182,8 +182,13 @@ class BreakingBadWeighted(BreakingBadBase):
+             "redundant_pieces": data["redundant_pieces"],
+             "pieces": data["pieces"],
+             "mesh_scale": data["mesh_scale"],
+-            "meshes": data["meshes"],
+         }
++        # BreakingBadBase.get_data drops the meshes for the train split;
++        # the released code still referenced them unconditionally, which makes
++        # training with sample_method=weighted raise KeyError.
++        if "meshes" in data:
++            out["meshes"] = data["meshes"]
++        return out
+ 
+ if __name__ == "__main__":
+     dataset = BreakingBadWeighted(
+diff --git a/assembly/models/denoiser/denoiser_base.py b/assembly/models/denoiser/denoiser_base.py
+index 32cc185..c16cd2c 100644
+--- a/assembly/models/denoiser/denoiser_base.py
++++ b/assembly/models/denoiser/denoiser_base.py
+@@ -27,6 +27,7 @@ from .modules.evaluation.evaluator import (
+     calc_part_acc,
+     calc_part_acc_weighted,
+     calc_shape_cd,
++    calc_shape_cd_all_weighted,
+     calc_shape_cd_weighted,
+     rot_metrics,
+     trans_metrics,
+@@ -78,6 +79,18 @@ class DenoiserBase(L.LightningModule):
+         self.acc_list = []
+         self.cd_list = []
+ 
++    def train(self, mode: bool = True):
++        # ``__init__`` freezes the feature extractor and puts it in eval mode,
++        # but Lightning calls ``model.train()`` before every training epoch and
++        # that walks the whole module tree.  The extractor's 11 BatchNorm
++        # layers then resume updating their running statistics -- statistics
++        # that ``on_save_checkpoint`` never stores, so a reloaded LoRA
++        # checkpoint would be evaluated on completely different features.
++        # Re-freeze the mode after every switch.
++        super().train(mode)
++        self.feature_extractor.eval()
++        return self
++
+     def enable_lora(
+         self,
+         ckpt_path: Optional[str] = None,
+@@ -100,6 +113,10 @@ class DenoiserBase(L.LightningModule):
+         if self.lora_config is not None or isinstance(self.denoiser, PeftModel):
+             checkpoint["lora_config"] = self.lora_config
+             checkpoint["state_dict"] = get_peft_model_state_dict(self.denoiser)
++        # The frozen feature extractor is not part of the PEFT state dict, but
++        # its buffers (BatchNorm running stats) must round-trip for the saved
++        # checkpoint to reproduce the fine-tuned model.
++        checkpoint["feature_extractor_state_dict"] = self.feature_extractor.state_dict()
+ 
+         return super().on_save_checkpoint(checkpoint)
+ 
+@@ -510,6 +527,19 @@ class DenoiserBase(L.LightningModule):
+                 part_valids_wo_redundancy=part_valids_wo_redundancy,
+             )
+ 
++        shape_cd_all = shape_cd
++        if (data_dict["redundancy"] > 0).any():
++            shape_cd_all = calc_shape_cd_all_weighted(
++                pts,
++                gt_trans=gt_trans,
++                gt_rots=gt_rots,
++                pred_trans=pred_trans,
++                pred_rots=pred_rots,
++                points_per_part=points_per_part,
++                part_valids=part_valids,
++                part_valids_wo_redundancy=part_valids_wo_redundancy,
++            )
++
+         rmse_r = rot_metrics(
+             pred_rots_padded, gt_rots_padded, part_valids_wo_redundancy, "rmse"
+         )
+@@ -549,6 +579,7 @@ class DenoiserBase(L.LightningModule):
+                     "rmse_t": rmse_t[b].detach().item(),
+                     "rmse_r": rmse_r[b].detach().item(),
+                     "shape_cd": shape_cd[b].detach().item(),
++                    "shape_cd_all": shape_cd_all[b].detach().item(),
+                     "removal_pieces": data_dict["removal_pieces"][b],
+                     "redundant_pieces": data_dict["redundant_pieces"][b],
+                     "pieces": data_dict["pieces"][b],
+diff --git a/assembly/models/denoiser/modules/evaluation/evaluator.py b/assembly/models/denoiser/modules/evaluation/evaluator.py
+index 889443c..4bdfde8 100644
+--- a/assembly/models/denoiser/modules/evaluation/evaluator.py
++++ b/assembly/models/denoiser/modules/evaluation/evaluator.py
+@@ -302,3 +302,77 @@ def calc_shape_cd_weighted(
+     shape_cd = _valid_mean(shape_cd, part_valids_wo_redundancy)
+ 
+     return shape_cd
++
++
++@torch.no_grad()
++def calc_shape_cd_all_weighted(
++    pts: torch.Tensor,
++    gt_trans: torch.Tensor,
++    gt_rots: torch.Tensor,
++    pred_trans: torch.Tensor,
++    pred_rots: torch.Tensor,
++    points_per_part: torch.Tensor,
++    part_valids: torch.Tensor,
++    part_valids_wo_redundancy: torch.Tensor,
++):
++    """Symmetric assembly Chamfer that keeps foreign predictions.
++
++    GARF's native shape CD deliberately masks redundancy.  For T3c we need a
++    second diagnostic that compares the GT assembly of true fragments with the
++    predicted assembly of true + foreign fragments.  The native metric remains
++    untouched and comparable with the published none-degradation results.
++    """
++    B, _, _ = pts.shape
++    flat_pts = pts.reshape(-1, 3)
++    valid_counts = part_valids.sum(dim=-1)
++    valid_offset = torch.cat(
++        [
++            torch.zeros(1, dtype=torch.long, device=part_valids.device),
++            valid_counts.cumsum(0),
++        ]
++    )
++    scores = []
++    point_cursor = 0
++    for batch_index in range(B):
++        first_part = int(valid_offset[batch_index].item())
++        last_part = int(valid_offset[batch_index + 1].item())
++        if first_part == last_part:
++            continue
++        counts = points_per_part[batch_index][part_valids[batch_index]]
++        true_flags = part_valids_wo_redundancy[batch_index][
++            part_valids[batch_index]
++        ]
++        count_sum = int(counts.sum().item())
++        blocks = torch.split(
++            flat_pts[point_cursor : point_cursor + count_sum],
++            counts.tolist(),
++            dim=0,
++        )
++        point_cursor += count_sum
++
++        gt_parts = [
++            p3dt.quaternion_apply(gt_rots[first_part + i], block)
++            + gt_trans[first_part + i]
++            for i, block in enumerate(blocks)
++        ]
++        pred_parts = [
++            p3dt.quaternion_apply(pred_rots[first_part + i], block)
++            + pred_trans[first_part + i]
++            for i, block in enumerate(blocks)
++        ]
++        gt_assembly = torch.cat(
++            [part for part, keep in zip(gt_parts, true_flags) if bool(keep)],
++            dim=0,
++        )
++        pred_assembly = torch.cat(pred_parts, dim=0)
++        score, _ = chamfer_distance(
++            x=gt_assembly.unsqueeze(0),
++            y=pred_assembly.unsqueeze(0),
++            single_directional=False,
++            point_reduction="mean",
++            batch_reduction=None,
++        )
++        scores.append(score.mean())
++    if not scores:
++        return torch.zeros(B, device=pts.device, dtype=pts.dtype)
++    return torch.stack(scores)
+diff --git a/assembly/data/breaking_bad/t3.py b/assembly/data/breaking_bad/t3.py
+new file mode 100644
+index 0000000..60acf57
+--- /dev/null
++++ b/assembly/data/breaking_bad/t3.py
+@@ -0,0 +1,325 @@
++"""GARF data loader extensions for the HyloFrac T3 degradations.
++
++The three perturbations follow HyloFrac's benchmark definitions, while the
++sampling, pose construction, anchor selection, inference path and metrics stay
++exactly in GARF's native protocol.  This is important because the published
++none-degradation numbers use the GARF HDF5 loader, not HyloFrac's evaluator.
++"""
++
++from __future__ import annotations
++
++import hashlib
++import json
++import os
++from typing import Dict, List, Optional
++
++import h5py
++import numpy as np
++import trimesh
++from torch.utils.data import ConcatDataset
++
++from .base import BreakingBadBase
++from .module import BreakingBadDataModule
++from .weighted import BreakingBadWeighted
++
++
++MISSING_FRACTIONS = {1: 0.1, 2: 0.2, 3: 0.3}
++EROSION_DEPTHS = {1: 0.02, 2: 0.05, 3: 0.1}
++FOREIGN_COUNTS = {1: 1, 2: 2, 3: 3}
++
++
++def _rng(scene_id: str, tag: str, seed_offset: int = 0) -> np.random.Generator:
++    payload = f"{scene_id}|{tag}".encode("utf-8")
++    seed = int.from_bytes(hashlib.sha256(payload).digest()[:8], "little")
++    return np.random.default_rng(seed ^ int(seed_offset))
++
++
++def erode_mesh(mesh: trimesh.Trimesh, depth: float,
++               rng: np.random.Generator) -> trimesh.Trimesh:
++    """Apply the HyloFrac T3b vertex displacement in normalized scene units."""
++    vertices = np.asarray(mesh.vertices, dtype=np.float64)
++    normals = np.asarray(mesh.vertex_normals, dtype=np.float64)
++    noise = rng.uniform(-depth, depth, size=vertices.shape)
++    return trimesh.Trimesh(
++        vertices=vertices + normals * (depth + noise),
++        faces=np.asarray(mesh.faces),
++        process=False,
++    )
++
++
++def _piece_keys(handle: h5py.File, group_name: str) -> List[str]:
++    return sorted(handle[group_name]["pieces"].keys(), key=int)
++
++
++def _load_mesh(handle: h5py.File, group_name: str, piece_key: str) -> trimesh.Trimesh:
++    piece = handle[group_name]["pieces"][piece_key]
++    return trimesh.Trimesh(
++        vertices=np.asarray(piece["vertices"][:], dtype=np.float64),
++        faces=np.asarray(piece["faces"][:], dtype=np.int64),
++        process=False,
++    )
++
++
++def load_foreign_manifest(path: Optional[str]) -> Dict[str, dict]:
++    if not path:
++        return {}
++    with open(path, "r", encoding="utf-8") as handle:
++        payload = json.load(handle)
++    if not isinstance(payload, dict):
++        raise ValueError(f"{path}: foreign manifest must contain an object")
++    return payload
++
++
++class BreakingBadT3(BreakingBadWeighted):
++    """Area-weighted GARF loader with one optional HyloFrac T3 degradation."""
++
++    def __init__(
++        self,
++        *args,
++        missing_frac: float = 0.0,
++        erosion_depth: float = 0.0,
++        foreign_count: int = 0,
++        foreign_manifest: Optional[str] = None,
++        max_true_parts: int = 100,
++        degradation_seed: int = 0,
++        **kwargs,
++    ):
++        if missing_frac > 0.0 and erosion_depth > 0.0:
++            raise ValueError("T3 degradations are independent; use only one")
++        if foreign_count and (missing_frac > 0.0 or erosion_depth > 0.0):
++            raise ValueError("T3c foreign is independent of T3a/T3b")
++        self.missing_frac = float(missing_frac)
++        self.erosion_depth = float(erosion_depth)
++        self.foreign_count = int(foreign_count)
++        self.foreign_manifest_path = foreign_manifest
++        self.foreign_manifest = load_foreign_manifest(foreign_manifest)
++        self.max_true_parts = int(max_true_parts)
++        self.degradation_seed = int(degradation_seed)
++        super().__init__(*args, **kwargs)
++        # The transformed sample must expose the actual number of appended
++        # distractors, not the base data-module default.
++        self.num_redundancy = self.foreign_count
++
++    def get_data_list(self) -> List[str]:
++        """Keep all benchmark scenes by their *true* fragment count."""
++        with h5py.File(self.data_root, "r") as handle:
++            if self.category == "all":
++                names = (
++                    list(handle["data_split"]["everyday"][self.split])
++                    + list(handle["data_split"]["artifact"][self.split])
++                )
++            else:
++                names = list(handle["data_split"][self.category][self.split])
++            out: List[str] = []
++            for raw_name in names:
++                name = raw_name.decode("utf-8") if isinstance(raw_name, bytes) else str(raw_name)
++                n_parts = len(handle[name]["pieces"])
++                if self.min_parts <= n_parts <= self.max_true_parts:
++                    out.append(name)
++        return out
++
++    def _foreign_pieces(self, scene_id: str) -> List[dict]:
++        if self.foreign_count <= 0:
++            return []
++        entry = self.foreign_manifest.get(scene_id)
++        if entry is None:
++            raise KeyError(
++                f"{scene_id}: missing foreign manifest entry "
++                f"({self.foreign_manifest_path})"
++            )
++        selected = entry.get(str(self.foreign_count), [])
++        if len(selected) < self.foreign_count:
++            raise ValueError(
++                f"{scene_id}: requested {self.foreign_count} foreign pieces, "
++                f"manifest has {len(selected)}"
++            )
++        return selected[: self.foreign_count]
++
++    def get_data(self, index: int):
++        """Load one scene and apply exactly one T3 perturbation.
++
++        The original scene scale is computed before missing/erosion.  This
++        keeps the remaining pieces in the same normalized scene frame as the
++        none condition and matches GARF's built-in removal behavior.
++        """
++        name = self.data_list[index]
++        scene_id = name.rsplit("/", 1)[-1]
++        split = name.split("/")[-2]
++        with h5py.File(self.data_root, "r") as handle:
++            piece_keys = _piece_keys(handle, name)
++            pieces_names = [
++                raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
++                for raw in handle[name]["pieces_names"][:]
++            ]
++            if len(piece_keys) != len(pieces_names):
++                raise ValueError(f"{name}: piece/key count mismatch")
++
++            meshes = [_load_mesh(handle, name, key) for key in piece_keys]
++            mesh_scale = 1.0
++            for mesh in meshes:
++                mesh_scale = max(mesh_scale, float(np.max(mesh.extents)))
++
++            original_indices = np.arange(len(meshes))
++            removed = []
++            if self.missing_frac > 0.0 and len(meshes) >= 3:
++                n_remove = min(
++                    max(1, round(self.missing_frac * len(meshes))),
++                    len(meshes) - 2,
++                )
++                areas = np.asarray([float(mesh.area) for mesh in meshes])
++                remove_idx = np.argsort(areas, kind="stable")[:n_remove]
++                remove_set = set(int(i) for i in remove_idx)
++                removed = [pieces_names[i] for i in sorted(remove_set)]
++                keep = [i for i in range(len(meshes)) if i not in remove_set]
++                original_indices = original_indices[keep]
++                meshes = [meshes[i] for i in keep]
++                piece_keys = [piece_keys[i] for i in keep]
++                pieces_names = [pieces_names[i] for i in keep]
++
++            if self.erosion_depth > 0.0:
++                meshes = [
++                    erode_mesh(
++                        mesh,
++                        self.erosion_depth,
++                        _rng(
++                            scene_id,
++                            f"{piece_name}|erode{self.erosion_depth:g}",
++                            self.degradation_seed,
++                        ),
++                    )
++                    for mesh, piece_name in zip(meshes, pieces_names)
++                ]
++
++            meshes = [mesh.apply_scale(1.0 / mesh_scale) for mesh in meshes]
++
++            shared_faces = []
++            for key in piece_keys:
++                piece = handle[name]["pieces"][key]
++                if "shared_faces" in piece:
++                    shared_faces.append(np.asarray(piece["shared_faces"][:], dtype=np.int64))
++                else:
++                    shared_faces.append(
++                        -np.ones(len(handle[name]["pieces"][key]["faces"]), dtype=np.int64)
++                    )
++            old_to_new = np.full(len(original_indices) + len(removed), -1, dtype=np.int64)
++            old_to_new[original_indices] = np.arange(len(original_indices))
++            for labels in shared_faces:
++                valid = labels >= 0
++                labels[valid] = old_to_new[labels[valid]]
++
++            foreign = self._foreign_pieces(scene_id)
++            redundant_pieces = []
++            for foreign_index, item in enumerate(foreign):
++                source_scene = str(item["source_scene"])
++                source_piece_name = str(item["piece"])
++                source_names = [
++                    raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
++                    for raw in handle[source_scene]["pieces_names"][:]
++                ]
++                try:
++                    position = source_names.index(source_piece_name)
++                except ValueError as exc:
++                    raise KeyError(
++                        f"{source_scene}: fragment {source_piece_name} not in HDF5"
++                    ) from exc
++                source_key = _piece_keys(handle, source_scene)[position]
++                foreign_mesh = _load_mesh(handle, source_scene, source_key)
++                meshes.append(foreign_mesh)
++                shared_faces.append(-np.ones(len(foreign_mesh.faces), dtype=np.int64))
++                pieces_names.append(
++                    f"foreign_{foreign_index}:{scene_id}:{source_scene}:{source_piece_name}"
++                )
++                redundant_pieces.append(f"{source_scene}/{source_piece_name}")
++
++            if len(meshes) > self.max_parts:
++                raise ValueError(
++                    f"{name}: {len(meshes)} pieces exceed capacity {self.max_parts}"
++                )
++            graph = self.get_graph(shared_faces=shared_faces)
++
++        pointclouds_gt, pointclouds_normals_gt, fracture_surface_gt = self.sample_points(
++            meshes=meshes,
++            shared_faces=shared_faces,
++        )
++        data = {
++            "index": index,
++            "name": name,
++            "num_parts": len(meshes),
++            "pointclouds_gt": pointclouds_gt,
++            "pointclouds_normals_gt": pointclouds_normals_gt,
++            "fracture_surface_gt": fracture_surface_gt,
++            "graph": graph,
++            "removal_pieces": ",".join(removed),
++            "redundant_pieces": ",".join(redundant_pieces),
++            "pieces": ",".join(pieces_names),
++            "mesh_scale": mesh_scale,
++            "meshes": meshes,
++        }
++        if self.split == "train":
++            del data["meshes"]
++        return data
++
++
++class BreakingBadT3DataModule(BreakingBadDataModule):
++    """Lightning data module constructing the GARF-compatible T3 dataset."""
++
++    def __init__(
++        self,
++        *args,
++        missing_frac: float = 0.0,
++        erosion_depth: float = 0.0,
++        foreign_count: int = 0,
++        foreign_manifest: Optional[str] = None,
++        max_true_parts: int = 100,
++        degradation_seed: int = 0,
++        **kwargs,
++    ):
++        self.t3_missing_frac = float(missing_frac)
++        self.t3_erosion_depth = float(erosion_depth)
++        self.t3_foreign_count = int(foreign_count)
++        self.t3_foreign_manifest = foreign_manifest
++        self.t3_max_true_parts = int(max_true_parts)
++        self.t3_degradation_seed = int(degradation_seed)
++        super().__init__(*args, **kwargs)
++        self.dataset_cls = BreakingBadT3
++
++    def _dataset(self, split: str):
++        datasets = []
++        for category in self.categories:
++            root = (
++                self.additional_data_root[category]
++                if self.additional_data_root is not None
++                and category in self.additional_data_root
++                else self.data_root
++            )
++            datasets.append(
++                BreakingBadT3(
++                    split=split,
++                    data_root=root,
++                    category=category,
++                    min_parts=self.min_parts,
++                    max_parts=self.max_parts,
++                    num_points_to_sample=self.num_points_to_sample,
++                    min_points_per_part=self.min_points_per_part,
++                    multi_ref=self.multi_ref,
++                    mesh_sample_strategy=self.mesh_sample_strategy,
++                    random_anchor=self.random_anchor,
++                    num_removal=0,
++                    num_redundancy=self.t3_foreign_count,
++                    missing_frac=self.t3_missing_frac,
++                    erosion_depth=self.t3_erosion_depth,
++                    foreign_count=self.t3_foreign_count,
++                    foreign_manifest=self.t3_foreign_manifest,
++                    max_true_parts=self.t3_max_true_parts,
++                    degradation_seed=self.t3_degradation_seed,
++                )
++            )
++        return ConcatDataset(datasets)
++
++    def setup(self, stage):
++        # Evaluation uses the `test` stage only.  Keeping `fit` explicit makes
++        # an accidental T3 training run fail rather than silently altering loss.
++        if stage == "fit":
++            raise RuntimeError("BreakingBadT3DataModule is evaluation-only")
++        if stage in ("test", "predict"):
++            self.val_dataset = self._dataset(self.test_split)
+diff --git a/configs/data/breaking_bad_t3.yaml b/configs/data/breaking_bad_t3.yaml
+new file mode 100644
+index 0000000..a386f0c
+--- /dev/null
++++ b/configs/data/breaking_bad_t3.yaml
+@@ -0,0 +1,20 @@
++_target_: assembly.data.breaking_bad.t3.BreakingBadT3DataModule
++data_root: ???
++categories: ["everyday"]
++min_parts: 2
++max_parts: 100
++max_true_parts: 100
++num_points_to_sample: 5000
++min_points_per_part: 20
++sample_method: weighted
++batch_size: 32
++num_workers: 16
++num_removal: 0
++num_redundancy: 0
++multi_ref: false
++test_split: val
++missing_frac: 0.0
++erosion_depth: 0.0
++foreign_count: 0
++foreign_manifest: null
++degradation_seed: 0
