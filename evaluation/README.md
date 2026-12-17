@@ -4,7 +4,13 @@ Run the examples from the root of this repository. Use a separate output directo
 
 ## Environment
 
-Use a CUDA environment with the dependencies of [GARF](https://github.com/ai4ce/GARF/tree/2d489c0b7b58de8af774aa1657c86c638e4744c2), including PyTorch3D, torch-scatter, spconv, Lightning, Hydra and PEFT. Install builds compatible with your PyTorch and CUDA versions. Mesh packing also uses h5py, trimesh, SciPy and fast-simplification. Reporting alone requires Python 3.10+ and NumPy.
+Use a CUDA environment with the dependencies of [GARF](https://github.com/ai4ce/GARF/tree/2d489c0b7b58de8af774aa1657c86c638e4744c2), including PyTorch3D, torch-scatter, spconv, Lightning, Hydra and PEFT. Install builds compatible with your PyTorch and CUDA versions. Mesh packing also uses h5py, trimesh, SciPy and fast-simplification. The evaluation tools import [HyloFrac](https://github.com/Mirakelor/HyloFrac) directly for mesh loading, perturbation settings, erosion, random seeds and pose metrics. Use the pinned revision below because the seed helper is internal. Reporting requires Python 3.10+, NumPy, SciPy, trimesh and the HyloFrac source tree.
+
+```bash
+git clone https://github.com/Mirakelor/HyloFrac.git ../HyloFrac
+git -C ../HyloFrac checkout --detach 2f4638303ea7f4fe0f6949513d87fce863239f1a
+export PYTHONPATH="$(cd ../HyloFrac/src && pwd)${PYTHONPATH:+:$PYTHONPATH}"
+```
 
 Apply the evaluation patch once to a dedicated checkout. It adds split selection, weighted loading fixes, feature extractor buffer handling, perturbations and Chamfer distance including distractors. The patch targets the linked GARF revision and its changes to GARF are distributed under [GARF's GPLv3 license](https://github.com/ai4ce/GARF/blob/2d489c0b7b58de8af774aa1657c86c638e4744c2/LICENSE).
 
@@ -68,6 +74,6 @@ python evaluation/test_report.py
 
 The summary includes all scenes and nonempty bins by remaining native part count. It averages GARF part accuracy at 0.01, Euler rotation RMSE in degrees, translation RMSE and shape Chamfer distance across scenes. Only `shape_cd_all` includes predicted foreign fragments. Extra pose metrics use the final prediction and exclude appended distractors.
 
-- `geodesic_scene_rms_deg` takes the RMS of the scene means of unsigned quaternion geodesic angles.
+- `geodesic_scene_rms_deg` takes the RMS of the scene means of geodesic angles computed from rotation matrices.
 - `translation_scene_rms` takes the RMS of per-scene RMS Euclidean translation errors in normalized coordinates.
 - Part RMS and median columns pool individual fragments, giving larger assemblies more weight.

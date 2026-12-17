@@ -6,13 +6,13 @@ import json
 from pathlib import Path
 
 import numpy as np
+from hylofrac.eval.metrics import rmse_rot_geodesic, rmse_trans
+from scipy.spatial.transform import Rotation
 
 
-def unit(q):
-    norm = np.linalg.norm(q, axis=-1, keepdims=True)
-    if np.any(norm < 1e-12):
-        raise ValueError("Zero quaternion")
-    return q / norm
+def rotation_matrices(poses):
+    # GARF stores WXYZ. SciPy expects XYZW by default.
+    return Rotation.from_quat(poses[:, [4, 5, 6, 3]]).as_matrix()
 
 
 def score(scene):
@@ -24,15 +24,14 @@ def score(scene):
         raise ValueError(f"Invalid pose dimensions for {scene['name']}")
     if not np.isfinite(gt).all() or not np.isfinite(pred).all():
         raise ValueError("Non-finite pose")
-    dot = np.sum(unit(gt[:, 3:]) * unit(pred[:, 3:]), axis=1)
-    rotation = np.degrees(2 * np.arccos(np.clip(abs(dot), 0, 1)))
-    translation = np.linalg.norm(pred[:, :3] - gt[:, :3], axis=1)
+    _, rotation = rmse_rot_geodesic(rotation_matrices(gt), rotation_matrices(pred))
+    translation_rms, translation = rmse_trans(gt[:, :3], pred[:, :3])
     row = {"scene": scene["name"], "parts": count, "foreign": foreign}
     for key in ("part_acc", "rmse_r", "rmse_t", "shape_cd"):
         row[key] = float(scene[key])
     row["shape_cd_all"] = float(scene["shape_cd_all"]) if foreign else row["shape_cd"]
     row["geodesic_mean_deg"] = rotation.mean()
-    row["translation_rms"] = np.sqrt(np.mean(translation**2))
+    row["translation_rms"] = translation_rms
     return row, rotation, translation
 
 

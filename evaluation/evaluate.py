@@ -7,6 +7,7 @@ from pathlib import Path
 import hydra
 import lightning as L
 import torch
+from hylofrac.eval.evaluate import parse_degrade
 from lightning.pytorch.loggers import CSVLogger
 from omegaconf import OmegaConf
 
@@ -18,14 +19,11 @@ DATASETS = {
     "homo": ("artifact", 100, "test", 42),
     "bone": ("pig_bone", 4, "val", 42),
 }
-CONDITIONS = {
-    "clean": {},
-    **{f"missing-{i}": {"missing_frac": x} for i, x in enumerate((0.1, 0.2, 0.3), 1)},
-    **{
-        f"erosion-{i}": {"erosion_depth": x} for i, x in enumerate((0.02, 0.05, 0.1), 1)
-    },
-    **{f"foreign-{i}": {"foreign_count": i} for i in range(1, 4)},
-}
+CONDITIONS = ["clean"] + [
+    f"{kind}-{level}"
+    for kind in ("missing", "erosion", "foreign")
+    for level in range(1, 4)
+]
 
 
 def load_weights(model, base, adapter):
@@ -108,8 +106,9 @@ def main():
     ):
         cfg = hydra.compose(config_name="eval", overrides=overrides)
     cfg.ckpt_path = str(args.base)
-    params = dict(CONDITIONS[args.condition])
-    if "foreign_count" in params:
+    params = {} if args.condition == "clean" else parse_degrade(args.condition)
+    if "foreign_n" in params:
+        params["foreign_count"] = int(params.pop("foreign_n"))
         params["foreign_manifest"] = str(args.manifest.resolve())
         cap += 3
     data = hydra.utils.instantiate(

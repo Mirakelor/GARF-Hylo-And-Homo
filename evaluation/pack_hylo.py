@@ -26,6 +26,7 @@ from concurrent.futures import ProcessPoolExecutor
 import h5py
 import numpy as np
 import trimesh
+from hylofrac.dataset.annotate import load_mesh
 
 trimesh.util.log.setLevel("ERROR")
 
@@ -37,13 +38,6 @@ PAD = 3  # zero-padded piece group keys -> h5py key order == numeric order
 # --------------------------------------------------------------------------- #
 # geometry helpers
 # --------------------------------------------------------------------------- #
-
-
-def load_mesh(path: str) -> trimesh.Trimesh:
-    mesh = trimesh.load(path, force="mesh", process=False)
-    if isinstance(mesh, trimesh.Scene):
-        mesh = trimesh.util.concatenate(tuple(mesh.geometry.values()))
-    return mesh
 
 
 def decimate(mesh: trimesh.Trimesh, face_target: int) -> trimesh.Trimesh:
@@ -69,7 +63,7 @@ def label_interface_faces(
 ) -> list[np.ndarray]:
     """Per-face neighbour id for faces lying on a fracture interface.
 
-    Reimplements the rule from HyloFrac's ``annotate.py``: a face of fragment
+    For the GARF shared_faces array, a face of fragment
     ``i`` is an interface face for neighbour ``j`` when all three of its
     vertices lie within ``eps`` of fragment ``j``.  ``j`` is represented by a
     dense surface sample (``samples_per_face`` points per face) so that the

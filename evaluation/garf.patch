@@ -222,7 +222,7 @@ new file mode 100644
 index 0000000..60acf57
 --- /dev/null
 +++ b/assembly/data/breaking_bad/t3.py
-@@ -0,0 +1,325 @@
+@@ -0,0 +1,300 @@
 +"""GARF data loader extensions for the HyloFrac T3 degradations.
 +
 +The three perturbations follow HyloFrac's benchmark definitions, while the
@@ -233,7 +233,6 @@ index 0000000..60acf57
 +
 +from __future__ import annotations
 +
-+import hashlib
 +import json
 +import os
 +from typing import Dict, List, Optional
@@ -241,35 +240,12 @@ index 0000000..60acf57
 +import h5py
 +import numpy as np
 +import trimesh
++from hylofrac.eval.loader import _scene_seed, erode_mesh
 +from torch.utils.data import ConcatDataset
 +
 +from .base import BreakingBadBase
 +from .module import BreakingBadDataModule
 +from .weighted import BreakingBadWeighted
-+
-+
-+MISSING_FRACTIONS = {1: 0.1, 2: 0.2, 3: 0.3}
-+EROSION_DEPTHS = {1: 0.02, 2: 0.05, 3: 0.1}
-+FOREIGN_COUNTS = {1: 1, 2: 2, 3: 3}
-+
-+
-+def _rng(scene_id: str, tag: str, seed_offset: int = 0) -> np.random.Generator:
-+    payload = f"{scene_id}|{tag}".encode("utf-8")
-+    seed = int.from_bytes(hashlib.sha256(payload).digest()[:8], "little")
-+    return np.random.default_rng(seed ^ int(seed_offset))
-+
-+
-+def erode_mesh(mesh: trimesh.Trimesh, depth: float,
-+               rng: np.random.Generator) -> trimesh.Trimesh:
-+    """Apply the HyloFrac T3b vertex displacement in normalized scene units."""
-+    vertices = np.asarray(mesh.vertices, dtype=np.float64)
-+    normals = np.asarray(mesh.vertex_normals, dtype=np.float64)
-+    noise = rng.uniform(-depth, depth, size=vertices.shape)
-+    return trimesh.Trimesh(
-+        vertices=vertices + normals * (depth + noise),
-+        faces=np.asarray(mesh.faces),
-+        process=False,
-+    )
 +
 +
 +def _piece_keys(handle: h5py.File, group_name: str) -> List[str]:
@@ -406,9 +382,8 @@ index 0000000..60acf57
 +                    erode_mesh(
 +                        mesh,
 +                        self.erosion_depth,
-+                        _rng(
-+                            scene_id,
-+                            f"{piece_name}|erode{self.erosion_depth:g}",
++                        _scene_seed(
++                            f"{scene_id}|{piece_name}|erode{self.erosion_depth:g}",
 +                            self.degradation_seed,
 +                        ),
 +                    )
